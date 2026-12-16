@@ -1,5 +1,6 @@
 name: Build LiveExec32
 
+# Feature branches can request this workflow through workflow_dispatch.
 on:
   push:
     branches: [main, dev]
