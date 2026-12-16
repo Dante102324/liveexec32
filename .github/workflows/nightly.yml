@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      frame_diagnostics:
+        description: Build runtime with periodic in-memory frame timing summaries
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -16,6 +21,8 @@ jobs:
   build:
     runs-on: macos-26
     timeout-minutes: 90
+    env:
+      LC32_FRAME_DIAGNOSTICS: ${{ github.event_name == 'workflow_dispatch' && inputs.frame_diagnostics == true && '1' || '0' }}
     permissions:
       contents: read
     outputs:
@@ -75,6 +82,25 @@ jobs:
           "$tools_dir/pzb"
         echo "$tools_dir" >> "$GITHUB_PATH"
 
+    - name: Test frame timing diagnostics
+      run: gmake -C test check-frame-diagnostics
+
+    - name: Build UIKit guest launch smoke test
+      shell: bash
+      run: |
+        set -euo pipefail
+        output="$RUNNER_TEMP/lc32-smoke"
+        gmake -C test lc32-launch-smoke TEST_OUTPUT_DIR="$output"
+        fixture="$RUNNER_TEMP/LC32LaunchSmoke"
+        rm -rf "$fixture"
+        mkdir -p "$fixture/Payload/LC32LaunchSmoke.app"
+        install -m 0755 "$output/lc32-launch-smoke" \
+          "$fixture/Payload/LC32LaunchSmoke.app/lc32-launch-smoke"
+        install -m 0644 test/launch-smoke/Info.plist \
+          "$fixture/Payload/LC32LaunchSmoke.app/Info.plist"
+        codesign --force --sign - "$fixture/Payload/LC32LaunchSmoke.app/lc32-launch-smoke"
+        (cd "$fixture" && zip -qry "$RUNNER_TEMP/LC32LaunchSmoke.ipa" Payload)
+
     - name: Generate guest shims
       run: gmake -C GuestMakefile generate-shims
 
@@ -101,6 +127,13 @@ jobs:
     - name: Build IPA
       run: gmake package
 
+    - name: Audit runtime IPA packaging and build identity
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 Scripts/audit-runtime-ipa.py packages/*.ipa \
+          --commit "$GITHUB_SHA" --output packages/ipa-audit.json
+
     - name: Read build metadata
       id: metadata
       shell: bash
@@ -123,6 +156,14 @@ jobs:
           packages/*.ipa
           packages/*.deb
           packages/source.json
+          packages/ipa-audit.json
+        if-no-files-found: error
+
+    - name: Upload UIKit guest launch smoke test
+      uses: actions/upload-artifact@v7
+      with:
+        name: lc32-launch-smoke
+        path: ${{ runner.temp }}/LC32LaunchSmoke.ipa
         if-no-files-found: error
 
   release:

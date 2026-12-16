@@ -6,7 +6,7 @@ LC32_HOST_TEST_GOALS := check-jit-code-memory-mode check-float-structs check-gue
   check-foundation-ports-host check-uikit-compatibility-switch check-uikit-status-bar-orientation \
   check-guest-install check-host-selector-hooks check-uikit-screen-metrics-host \
   check-systemconfiguration-host check-coremedia-sample-buffers-host check-uikit-status-bar-host \
-  check-uikit-classic-presentation
+  check-uikit-classic-presentation check-frame-diagnostics
 LC32_HOST_ONLY_BUILD := $(if $(strip $(MAKECMDGOALS)),\
   $(if $(strip $(filter-out $(LC32_HOST_TEST_GOALS),$(MAKECMDGOALS))),,1),)
 
@@ -44,6 +44,15 @@ BUILD_INFO_LOGGING_HOST_TESTS := $(addprefix $(HOST_TEST_OUTPUT_DIR)/build-info-
 .PHONY: check-uikit-classic-presentation
 check-uikit-classic-presentation:
 	sh ./uikit_classic_presentation_host.sh
+
+.PHONY: check-frame-diagnostics
+check-frame-diagnostics:
+	@mkdir -p "$(HOST_TEST_OUTPUT_DIR)"
+	$(HOST_CXX) $(HOST_CXXFLAGS) -DLC32_FRAME_DIAGNOSTICS=1 -I../include \
+		frame_diagnostics_host.cpp \
+		../HostFrameworks/LC32/frame_diagnostics.cpp \
+		-o "$(HOST_TEST_OUTPUT_DIR)/frame-diagnostics-host"
+	"$(HOST_TEST_OUTPUT_DIR)/frame-diagnostics-host"
 
 check-float-structs:
 	@mkdir -p "$(HOST_TEST_OUTPUT_DIR)"
@@ -536,6 +545,8 @@ $(eval $(call lc32_guest_test,lc32-opengles-drawable,opengles_drawable_smoke.m,F
 lc32-opengles-drawable_CFLAGS += -DLC32_DRAWABLE_STANDALONE=1
 
 # UIKit and aggregate-argument bridges.
+# The launch smoke app links the SDK's original UIKit, like an installed app.
+$(eval $(call lc32_test,lc32-launch-smoke,launch_smoke.m,Foundation UIKit CoreGraphics))
 $(eval $(call lc32_guest_test,lc32-guest-fp-return,guest_fp_return.m,Foundation UIKit LC32))
 $(eval $(call lc32_guest_test,lc32-guest-host-aggregate-arguments,guest_host_aggregate_arguments.m,Foundation UIKit CoreGraphics LC32))
 $(eval $(call lc32_guest_test,lc32-uikit-thread-exit-drawing,uikit_thread_exit_drawing.m,Foundation UIKit QuartzCore CoreGraphics LC32))

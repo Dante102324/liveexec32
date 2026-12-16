@@ -246,3 +246,29 @@ package. The source uses the packaged app's version, build number, bundle ID,
 minimum iOS version, and IPA size, plus the current commit and workflow link.
 The nightly source is available as
 [source.json](https://github.com/LiveContainer/LiveExec32/releases/download/nightly/source.json).
+
+## CI packaging audit and guest launch fixture
+
+After `gmake package`, `Scripts/audit-runtime-ipa.py` checks the built IPA's
+launcher and host framework architecture, its RootFS frameworks, release
+version, and startup commit. It reads the archive directly on macOS with
+`xcrun lipo`, writes a JSON report containing the IPA SHA-256 and whether the
+build requested frame diagnostics, and does not extract or launch the bundle:
+
+```bash
+python3 Scripts/audit-runtime-ipa.py packages/*.ipa \
+    --commit "$(git rev-parse HEAD)" --output packages/ipa-audit.json
+```
+
+The workflow also builds an ordinary iOS UIKit guest, `lc32-launch-smoke`,
+against the guest iOS 10.3 SDK and packages it as the separate
+`lc32-launch-smoke` artifact. A phone launch showing “ARM32 guest running”
+checks LiveContainer's signing/JIT setup independently of a game. The fixture
+is not part of the runtime IPA or its app bundle. See the
+[FIFA 14 launch baseline](compatibility/fifa14-1.3.7.md) for the on-device gate.
+
+A default-off timing build can be requested manually with the workflow's
+`frame_diagnostics` input, or locally with `LC32_FRAME_DIAGNOSTICS=1`.
+It prints only periodic aggregate summaries to stderr; see
+[frame timing](compatibility/fifa14-1.3.7.md#gate-3-measure-the-limiter-and-verify-60-fps)
+for what they measure and the device acceptance criteria.

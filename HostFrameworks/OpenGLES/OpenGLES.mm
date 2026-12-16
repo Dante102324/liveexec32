@@ -26,6 +26,7 @@
 
 #include "bridge.h"
 #include "../../GuestFrameworks/OpenGLES/LC32OpenGLESBridge.h"
+#include "../../include/LC32FrameDiagnostics.h"
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -33,6 +34,9 @@
 @interface EAGLContext (LC32EAGLCompatibility)
 - (BOOL)lc32_renderbufferStorage:(NSUInteger)target
                     fromDrawable:(id<EAGLDrawable>)drawable;
+#if LC32_FRAME_DIAGNOSTICS
+- (BOOL)lc32_presentRenderbuffer:(NSUInteger)target;
+#endif
 @end
 
 @interface LC32EAGLContextStateLifetime : NSObject {
@@ -1053,6 +1057,21 @@ NSMapTable<NSNumber *, CAEAGLLayer *> *DrawableRenderbuffers(
     }
     return buffers;
 }
+
+#if LC32_FRAME_DIAGNOSTICS
+bool DrawablePresentation(EAGLContext *context) {
+    if(!context || context != EAGLContext.currentContext) return false;
+    GLint binding = 0;
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &binding);
+    if(!binding) return false;
+    EAGLSharegroup *sharegroup = context.sharegroup;
+    @synchronized(sharegroup) {
+        NSMapTable *buffers = DrawableRenderbuffers(sharegroup);
+        return buffers &&
+            [buffers objectForKey:@(static_cast<GLuint>(binding))] != nil;
+    }
+}
+#endif
 
 void ForgetDrawableRenderbuffers(GLsizei count, const GLuint *names) {
     EAGLSharegroup *sharegroup = EAGLContext.currentContext.sharegroup;
@@ -2311,6 +2330,15 @@ size_t VertexAttribElementCount(GLenum pname) {
     if(storage && normalizedStorage) {
         method_exchangeImplementations(storage, normalizedStorage);
     }
+#if LC32_FRAME_DIAGNOSTICS
+    Method present = class_getInstanceMethod(
+        contextClass, @selector(presentRenderbuffer:));
+    Method normalizedPresent = class_getInstanceMethod(
+        contextClass, @selector(lc32_presentRenderbuffer:));
+    if(present && normalizedPresent) {
+        method_exchangeImplementations(present, normalizedPresent);
+    }
+#endif
 }
 
 - (BOOL)lc32_renderbufferStorage:(NSUInteger)target
@@ -2408,11 +2436,22 @@ size_t VertexAttribElementCount(GLenum pname) {
     return result;
 }
 
+#if LC32_FRAME_DIAGNOSTICS
+- (BOOL)lc32_presentRenderbuffer:(NSUInteger)target {
+    const uint64_t started = LC32FrameDiagnosticsNow();
+    const bool drawable = DrawablePresentation(self);
+    const BOOL result = [self lc32_presentRenderbuffer:target];
+    LC32FrameDiagnosticsPresent(drawable, result == YES,
+        started, LC32FrameDiagnosticsNow());
+    return result;
+}
+#endif
+
 @end
 
-extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
-                                            uint32_t guestCall,
-                                            uint32_t) {
+static uint32_t LC32OpenGLESDispatchUninstrumented(uint32_t opcode,
+                                                    uint32_t guestCall,
+                                                    uint32_t) {
     LC32OpenGLESCall call;
     if(!ReadCall(guestCall, call)) return 0;
     DrainDeferredGuestMappingFrees();
@@ -5131,6 +5170,46 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
 #undef Q
 #undef I
 #undef F
+}
+
+#if LC32_FRAME_DIAGNOSTICS
+static bool IsDrawOpcode(uint32_t opcode) {
+    switch(static_cast<LC32OpenGLESOpcode>(opcode)) {
+        case LC32OpenGLESOpDrawArrays:
+        case LC32OpenGLESOpDrawArraysInstancedEXT:
+        case LC32OpenGLESOpDrawElements:
+        case LC32OpenGLESOpDrawElementsInstancedEXT:
+        case LC32OpenGLESOpDrawRangeElements:
+        case LC32OpenGLESOpDrawTexfOES:
+        case LC32OpenGLESOpDrawTexfvOES:
+        case LC32OpenGLESOpDrawTexiOES:
+        case LC32OpenGLESOpDrawTexivOES:
+        case LC32OpenGLESOpDrawTexsOES:
+        case LC32OpenGLESOpDrawTexsvOES:
+        case LC32OpenGLESOpDrawTexxOES:
+        case LC32OpenGLESOpDrawTexxvOES:
+            return true;
+        default:
+            return false;
+    }
+}
+#endif
+
+extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
+                                            uint32_t guestCall,
+                                            uint32_t reserved) {
+#if LC32_FRAME_DIAGNOSTICS
+    if(IsDrawOpcode(opcode)) LC32FrameDiagnosticsDraw();
+    if(!LC32FrameDiagnosticsSampleBridge())
+        return LC32OpenGLESDispatchUninstrumented(opcode, guestCall, reserved);
+    const uint64_t started = LC32FrameDiagnosticsNow();
+    const uint32_t result = LC32OpenGLESDispatchUninstrumented(
+        opcode, guestCall, reserved);
+    LC32FrameDiagnosticsBridge(started, LC32FrameDiagnosticsNow());
+    return result;
+#else
+    return LC32OpenGLESDispatchUninstrumented(opcode, guestCall, reserved);
+#endif
 }
 
 #pragma clang diagnostic pop

@@ -6,9 +6,10 @@ STRIP = 0
 # Theos otherwise pairs STRIP=0 with -O0. Keep symbols for device traces while
 # compiling the emulator and bridge hot paths as release code.
 OPTFLAG = -O2
-# Verbose bridge, loader, memory, and syscall traces are opt-in, independent
-# of optimization or debug symbols. Errors remain enabled in every build.
+# Opt-in verbose traces; errors remain enabled in every build.
 LC32_DEBUG_LOGS ?= 0
+# Opt-in in-memory frame timing; summaries are logged every two seconds.
+LC32_FRAME_DIAGNOSTICS ?= 0
 # Generated after a successful guest UIKit build; no separate host mode flag.
 LC32_GUEST_OVERRIDE_HEADER := $(abspath ../../GuestMakefile/.theos/override.h)
 # The root app signs the embedded copy after its optional Catalyst rewrite.
@@ -67,6 +68,7 @@ LiveExec32Shared_FILES = \
 	dynarmic_native_jit.cpp dynarmic_psynch.cpp dynarmic_workqueue.cpp \
 	dynarmic_core.cpp filesystem.cpp variables.cpp ap_getparents.c target.c \
 	bridge.mm host_selector_hooks.mm block_bridge.mm bridge.s log.m \
+	frame_diagnostics.cpp \
 	../Foundation/Foundation.mm ../Foundation/NSString.mm ../Foundation/MachPort.mm \
 	../Foundation/NSInvocation.mm ../Foundation/ObjectCallbacks.mm \
 	../CoreFoundation/CoreFoundation.mm ../CFNetwork/CFNetwork.mm \
@@ -83,6 +85,7 @@ LiveExec32Shared_FILES = \
 LiveExec32Shared_CFLAGS = \
 	-I. -I$(DYNARMIC_ROOT)/src -I../../include -DDYNARMIC_MASTER \
 	-I../../External/mini-gdbstub/include -DLC32_DEBUG_LOGS=$(LC32_DEBUG_LOGS) \
+	-DLC32_FRAME_DIAGNOSTICS=$(LC32_FRAME_DIAGNOSTICS) \
 	-include "$(LC32_GUEST_OVERRIDE_HEADER)"
 LiveExec32Shared_CCFLAGS = -std=c++17
 crash_exception.mm_CFLAGS = -fobjc-arc

@@ -1,6 +1,7 @@
 #import "LC32LegacyRotation.h"
 #import "LC32ClassicPresentation.h"
 #include "../../include/LC32UIKitCompatibilityConfig.h"
+#include "../../include/LC32FrameDiagnostics.h"
 #if LC32_UIKIT_COMPATIBILITY
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -527,17 +528,31 @@ extern "C" bool LC32NativeLegacyRotationStartupSceneReady(void) {
         // transaction one refresh. A late or previously paused link runs now.
         if(waiting) return;
     }
+#if LC32_FRAME_DIAGNOSTICS
+    const uint64_t started = LC32FrameDiagnosticsNow();
+#endif
     ((void (*)(id, SEL, CADisplayLink *))objc_msgSend)(_target, _action, link);
+#if LC32_FRAME_DIAGNOSTICS
+    LC32FrameDiagnosticsCallback(started);
+#endif
 }
 @end
 
 extern "C" id LC32LegacyStartupDisplayLinkTarget(id target, SEL *action) {
-    if(!target || !*action || !NSThread.isMainThread || LC32NativeLegacyRotationStartupSceneReady())
-        return target;
+    if(!target || !*action || !NSThread.isMainThread) return target;
+    const bool startupPending = !LC32NativeLegacyRotationStartupSceneReady();
+#if LC32_FRAME_DIAGNOSTICS
+    const bool diagnostics = true;
+#else
+    const bool diagnostics = false;
+#endif
+    if(!startupPending && !diagnostics) return target;
     LC32StartupDisplayLinkTarget *relay = [LC32StartupDisplayLinkTarget new];
     relay->_target = target;
     relay->_action = *action;
-    relay->_deadline = CACurrentMediaTime() + UIApplication.sharedApplication.statusBarOrientationAnimationDuration;
+    relay->_deadline = startupPending
+        ? CACurrentMediaTime() + UIApplication.sharedApplication.statusBarOrientationAnimationDuration
+        : 0;
     *action = @selector(tick:);
     return relay;
 }
