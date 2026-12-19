@@ -267,7 +267,11 @@ resumes the guest at its own `objc_exception_throw` with the shim's return
 address still in `LR`. Guest `@catch`, `@finally`, and rethrow paths therefore
 observe the exception in the guest runtime; an uncaught exception reaches the
 guest's own termination path rather than the host's. Only the generic host
-selector and host object-selector entry point has this boundary.
+selector and host object-selector entry point has this boundary. When the
+translated exception later ends a guest crash report, its emulator error text
+also names the throwing native call, the active native-to-guest callback
+selector, and the classes of that callback's host object arguments; no
+environment switch is needed.
 
 ## Host-to-guest method calls
 

@@ -31,6 +31,7 @@ std::recursive_mutex guestVmMutex;
 std::mutex guestMappingMutex;
 thread_local GuestAbortMetadata pendingGuestAbortMetadata;
 thread_local std::string pendingGuestCrashMessage;
+thread_local std::string pendingGuestHostExceptionContext;
 
 std::string FormatString(const char *format, va_list arguments) {
     va_list copiedArguments;

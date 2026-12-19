@@ -4642,6 +4642,100 @@ static double LC32InvokeGuestSelectorCGRectGuestDoubleHostDouble(
         LC32InvokeGuestSelectorCGRectRaw(self, _cmd, rect));
 }
 
+/*
+ * A native framework callback into a guest object can itself call back into
+ * native code which raises an Objective-C exception. The exception boundary
+ * then resumes the guest at its own objc_exception_throw, where the guest
+ * may abort without any native frame to explain which callback was active.
+ * Remember the active callback (and its host object argument classes) for
+ * the following guest crash report. Only class names are read here; no
+ * argument method is invoked while guest execution could be re-entered.
+ */
+struct LC32GuestCallbackDiagnostic {
+    const char *receiverClassName;
+    const char *selectorName;
+    u32 guestReceiver;
+    char arguments[4][64];
+    unsigned argumentCount;
+};
+
+static thread_local const LC32GuestCallbackDiagnostic *
+    LC32ActiveGuestCallbackDiagnostics[16];
+static thread_local unsigned LC32ActiveGuestCallbackDiagnosticDepth;
+
+struct LC32GuestCallbackDiagnosticScope {
+    bool pushed;
+    explicit LC32GuestCallbackDiagnosticScope(
+            const LC32GuestCallbackDiagnostic *diagnostic) {
+        constexpr unsigned capacity =
+            sizeof(LC32ActiveGuestCallbackDiagnostics) /
+                sizeof(*LC32ActiveGuestCallbackDiagnostics);
+        pushed = diagnostic &&
+            LC32ActiveGuestCallbackDiagnosticDepth < capacity;
+        if(pushed) {
+            LC32ActiveGuestCallbackDiagnostics[
+                LC32ActiveGuestCallbackDiagnosticDepth++] = diagnostic;
+        }
+    }
+    ~LC32GuestCallbackDiagnosticScope() {
+        if(pushed) --LC32ActiveGuestCallbackDiagnosticDepth;
+    }
+};
+
+static void LC32AppendExceptionText(std::string &text, const char *value,
+        size_t limit) {
+    if(!value) {
+        text += "(null)";
+        return;
+    }
+    const size_t length = strlen(value);
+    const size_t clipped = length < limit ? length : limit;
+    for(size_t index = 0; index < clipped; index++) {
+        const unsigned char character = (unsigned char)value[index];
+        text += (character >= 0x20 && character < 0x7f)
+            ? (char)character : ' ';
+    }
+    if(length > limit) text += "...";
+}
+
+static void LC32PublishHostExceptionContext(const char *receiverClassName,
+        SEL selector, NSException *raised) {
+    std::string context = "Host exception ";
+    LC32AppendExceptionText(context,
+        raised && raised.name ? raised.name.UTF8String : nullptr, 80);
+    context += ": ";
+    LC32AppendExceptionText(context,
+        raised && raised.reason ? raised.reason.UTF8String : nullptr, 220);
+    context += "\n  host call: -[";
+    context += receiverClassName ? receiverClassName : "(null)";
+    context += ' ';
+    context += selector ? sel_getName(selector) : "(null)";
+    context += ']';
+    if(LC32ActiveGuestCallbackDiagnosticDepth != 0) {
+        const LC32GuestCallbackDiagnostic *callback =
+            LC32ActiveGuestCallbackDiagnostics[
+                LC32ActiveGuestCallbackDiagnosticDepth - 1];
+        char guest[16];
+        snprintf(guest, sizeof(guest), "0x%08x",
+            callback->guestReceiver);
+        context += "\n  callback: -[";
+        context += callback->receiverClassName
+            ? callback->receiverClassName : "(null)";
+        context += ' ';
+        context += callback->selectorName
+            ? callback->selectorName : "(null)";
+        context += "] guest=";
+        context += guest;
+        for(unsigned index = 0; index < callback->argumentCount; index++) {
+            context += ' ';
+            context += callback->arguments[index];
+        }
+    }
+    pendingGuestHostExceptionContext = context;
+    fprintf(stderr, "LC32: %s\n", context.c_str());
+    fflush(stderr);
+}
+
 // Keep x2-x7 as explicit parameters, then consume any arguments which the
 // arm64 caller placed on the stack through va_list.
 static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
@@ -4668,6 +4762,13 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
     const u32 guestSelf = registered
         ? (u32)(u64)[self guest_self]
         : [self guest_selfOrNull];
+    LC32GuestCallbackDiagnostic diagnostic = {};
+    if(registered) {
+        diagnostic.receiverClassName = self
+            ? class_getName(object_getClass(self)) : "(null)";
+        diagnostic.selectorName = _cmd ? sel_getName(_cmd) : "(null)";
+        diagnostic.guestReceiver = guestSelf;
+    }
 
     LC32GuestBlockCallbackDescriptor callback = {};
     std::vector<id> callbackObjects;
@@ -4794,6 +4895,19 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
                 }
                 guest_args[guest_argc++] = LC32HostToGuestArgument(
                     argType, hostArgument);
+                if(unqualifiedType[0] == '@' &&
+                        unqualifiedType[1] != '?' &&
+                        diagnostic.argumentCount <
+                            sizeof(diagnostic.arguments) /
+                                sizeof(*diagnostic.arguments)) {
+                    id argumentObject = (id)hostArgument;
+                    snprintf(diagnostic.arguments[
+                                diagnostic.argumentCount++],
+                        sizeof(*diagnostic.arguments),
+                        "arg%d=%s", i - 2,
+                        argumentObject ? class_getName(
+                            object_getClass(argumentObject)) : "(nil)");
+                }
             } else if(!callbackFailure) {
                 LC32GuestBlockCallbackArgument &argument =
                     callback.arguments[i - 2];
@@ -4903,6 +5017,7 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
         }
         return 0;
     }
+    LC32GuestCallbackDiagnosticScope diagnosticScope(&diagnostic);
     return guest_objc_msgSend((int)guest_argc, guest_args);
 }
 
@@ -4936,6 +5051,16 @@ u32 LC32GuestExceptionThrowSymbol(void) {
 int LC32InvokeHostSelectorGuarded(u64 host_self, u64 host_cmd, u64 va_args,
                                   u64 *result, u32 *guest_exception) {
     if(!result || !guest_exception) abort();
+    char hostReceiverClassName[80] = "(nil)";
+    const bool allowUnmappedReceiver =
+        (host_cmd & SEL_ALLOW_UNMAPPED_RECEIVER) != 0;
+    if(host_self && !allowUnmappedReceiver) {
+        Class receiverClass = object_getClass((id)host_self);
+        if(receiverClass) {
+            snprintf(hostReceiverClassName, sizeof(hostReceiverClassName),
+                "%s", class_getName(receiverClass));
+        }
+    }
     NSException *raised = nil;
     @try {
         *result = InvokeNativeGuestHostCall([&] {
@@ -4949,6 +5074,9 @@ int LC32InvokeHostSelectorGuarded(u64 host_self, u64 host_cmd, u64 va_args,
          * be referenced while the guest unwinds, or later by a @catch. */
         raised = objc_retain(exception);
     }
+
+    LC32PublishHostExceptionContext(hostReceiverClassName,
+        (SEL)(host_cmd & ~LC32_HOST_SELECTOR_FLAG_MASK), raised);
 
     u32 guestObject = 0;
     @try {

@@ -635,6 +635,11 @@ public:
             pendingGuestAbortMetadata = {};
             crashMessage = std::move(pendingGuestCrashMessage);
             pendingGuestCrashMessage.clear();
+            if (!pendingGuestHostExceptionContext.empty()) {
+                if (!crashMessage.empty()) crashMessage += '\n';
+                crashMessage += pendingGuestHostExceptionContext;
+                pendingGuestHostExceptionContext.clear();
+            }
         }
 
         const auto registers = cpu->Regs();

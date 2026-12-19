@@ -243,6 +243,9 @@ extern std::recursive_mutex guestVmMutex;
 extern std::mutex guestMappingMutex;
 extern thread_local GuestAbortMetadata pendingGuestAbortMetadata;
 extern thread_local std::string pendingGuestCrashMessage;
+// Most recent host Objective-C exception translated at an SVC boundary on
+// this thread. DumpBacktrace appends it to a following guest crash report.
+extern thread_local std::string pendingGuestHostExceptionContext;
 extern std::mutex nativeLifecycleMutex;
 extern std::condition_variable nativeLifecycleCondition;
 extern NativeLifecycleState nativeLifecycleState;
