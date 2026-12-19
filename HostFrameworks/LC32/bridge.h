@@ -75,6 +75,16 @@ u32 LC32UpdateHostMapping(u32 guest_object,
 u64 LC32GetHostObject(u32 guest_self, u32 guest_class, bool returnClass);
 u64 LC32GetHostSelector(u32 guest_selector);
 u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args);
+// Invokes a host selector for guest code with an Objective-C exception
+// boundary. A host NSException raised by the method is converted to its guest
+// proxy instead of unwinding through the emulator's native frames. Returns 1
+// with *result when the call completed; returns 0 with *guest_exception when
+// the caller must resume the guest at its own objc_exception_throw entry.
+int LC32InvokeHostSelectorGuarded(u64 host_self, u64 host_cmd, u64 va_args,
+                                  u64 *result, u32 *guest_exception);
+// Guest objc_exception_throw address, including the ARM/Thumb interworking
+// bit, or 0 while the guest runtime has no throw entry.
+u32 LC32GuestExceptionThrowSymbol(void);
 u64 LC32InvokeHostNSStringFormat(u64 host_self,
                                  u64 host_selector,
                                  u64 host_format,

@@ -429,6 +429,7 @@ $(eval $(call lc32_guest_test,lc32-class-cluster-reuse,class_cluster_reuse.m,Fou
 $(eval $(call lc32_guest_test,lc32-guest-input-stream,guest_input_stream.m,Foundation LC32))
 $(eval $(call lc32_guest_test,lc32-stream-io,stream_io.m,Foundation CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-foundation-temporary-files,foundation_temporary_files.m,Foundation))
+$(eval $(call lc32_guest_test,lc32-foundation-exception,foundation_exception.m,Foundation))
 lc32-stream-io_CFLAGS := -DLC32_TEST_STREAM_BOUNDS
 $(eval $(call lc32_guest_test,lc32-root-dealloc-reentry,root_dealloc_reentry.m,Foundation LC32))
 $(eval $(call lc32_guest_test,lc32-collection-variadic,collection_variadic.m,Foundation))

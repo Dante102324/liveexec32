@@ -259,6 +259,16 @@ native return frame. Structure returns use explicit guest destination storage
 and currently support `NSRange` plus the recognized 16-, 32-, and 48-byte
 double-field layouts. Other layouts require a manual bridge.
 
+Host Objective-C exceptions are translated at this SVC boundary. An
+`NSException` raised by a native method (for example `NSRangeException` from an
+empty collection) does not unwind through the emulator's native frames: the
+bridge keeps the native exception alive, converts it with `guest_self`, and
+resumes the guest at its own `objc_exception_throw` with the shim's return
+address still in `LR`. Guest `@catch`, `@finally`, and rethrow paths therefore
+observe the exception in the guest runtime; an uncaught exception reaches the
+guest's own termination path rather than the host's. Only the generic host
+selector and host object-selector entry point has this boundary.
+
 ## Host-to-guest method calls
 
 A native send to a guest-backed class lands in an installed host IMP. The

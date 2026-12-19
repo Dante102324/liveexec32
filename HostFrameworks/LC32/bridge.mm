@@ -4923,6 +4923,51 @@ u64 LC32InvokeGuestSelector(id self, SEL _cmd, u64 arg2, u64 arg3,
     return host_result;
 }
 
+u32 LC32GuestExceptionThrowSymbol(void) {
+    static std::atomic<u32> cachedSymbol{0};
+    u32 symbol = cachedSymbol.load(std::memory_order_acquire);
+    if(symbol) return symbol;
+    if(threadHandle.jit == nullptr) return 0;
+    symbol = guest_dlsym("objc_exception_throw");
+    if(symbol) cachedSymbol.store(symbol, std::memory_order_release);
+    return symbol;
+}
+
+int LC32InvokeHostSelectorGuarded(u64 host_self, u64 host_cmd, u64 va_args,
+                                  u64 *result, u32 *guest_exception) {
+    if(!result || !guest_exception) abort();
+    NSException *raised = nil;
+    @try {
+        *result = InvokeNativeGuestHostCall([&] {
+            return LC32InvokeHostSelector(host_self, host_cmd, va_args);
+        });
+        return 1;
+    } @catch(NSException *exception) {
+        /* The runtime releases the caught exception when the @catch block
+         * ends. Keep one native reference for the guest proxy's lifetime
+         * pin: the thrown exception outlives this host frame and may still
+         * be referenced while the guest unwinds, or later by a @catch. */
+        raised = objc_retain(exception);
+    }
+
+    u32 guestObject = 0;
+    @try {
+        guestObject = [raised guest_self];
+    } @catch(NSException *conversionException) {
+        guestObject = 0;
+    }
+    if(guestObject && LC32GuestExceptionThrowSymbol()) {
+        *guest_exception = guestObject;
+        return 0;
+    }
+    /* Without a guest proxy or throw entry, preserve the previous behavior
+     * of letting the original host exception escape the bridge. */
+    fprintf(stderr, "LC32: cannot re-raise host exception %s in guest: %s\n",
+        raised.name.UTF8String ?: "?",
+        raised.reason.UTF8String ?: "?");
+    @throw raised;
+}
+
 void LC32InvokeGuestObjectCallback(id observer, SEL selector, id argument) {
     LC32TraceGuestMethodCallback(observer, selector);
     if(Dynarmic_guest_thread_is_registered()) {

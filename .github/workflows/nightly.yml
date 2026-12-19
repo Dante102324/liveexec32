@@ -107,6 +107,15 @@ jobs:
     - name: Build guest frameworks
       run: gmake -C GuestMakefile
 
+    - name: Build guest exception regression
+      shell: bash
+      run: |
+        set -euo pipefail
+        output="$RUNNER_TEMP/lc32-exception"
+        rm -rf "$output"
+        gmake -C test lc32-foundation-exception TEST_OUTPUT_DIR="$output"
+        test -f "$output/lc32-foundation-exception"
+
     - name: Assemble guest root filesystem
       run: bash GuestMakefile/pack-ramdisk.sh
 

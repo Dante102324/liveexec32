@@ -2238,12 +2238,34 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 }
                 u64 host_self = (u64)cpu->Regs()[0] | ((u64)cpu->Regs()[1] << 32);
                 u64 host_cmd = (u64)cpu->Regs()[2] | ((u64)cpu->Regs()[3] << 32);
-                u64 result = InvokeNativeGuestHostCall([&] {
-                    return LC32InvokeHostSelector(
-                        host_self, host_cmd, cpu->Regs()[Reg::SP]);
-                });
-                cpu->Regs()[0] = (u32)result;
-                cpu->Regs()[1] = (u32)(result >> 32);
+                u64 result = 0;
+                u32 guestException = 0;
+                if(LC32InvokeHostSelectorGuarded(host_self, host_cmd,
+                        cpu->Regs()[Reg::SP], &result, &guestException)) {
+                    cpu->Regs()[0] = (u32)result;
+                    cpu->Regs()[1] = (u32)(result >> 32);
+                } else {
+                    /*
+                     * The host method raised an Objective-C exception. Resume
+                     * the guest at its own objc_exception_throw with the
+                     * exception proxy so the guest unwinder, @catch and
+                     * uncaught-exception paths handle it. LR still holds the
+                     * generated shim's return address, so this replaces the
+                     * veneer's SVC with the call it was making.
+                     */
+                    const u32 entry = LC32GuestExceptionThrowSymbol();
+                    if(entry == 0) {
+                        fprintf(stderr,
+                            "LC32: guest exception entry is unavailable\n");
+                        cpu->Regs()[0] = 0;
+                        cpu->Regs()[1] = 0;
+                    } else {
+                        if(entry & 1) cpsr->setBit(THUMB_BIT);
+                        else cpsr->clearBit(THUMB_BIT);
+                        cpu->Regs()[Reg::R0] = guestException;
+                        cpu->Regs()[Reg::PC] = entry & ~1u;
+                    }
+                }
                 break;
             }
             case 1007: { // LC32GetHostObject

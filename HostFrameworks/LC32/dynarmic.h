@@ -363,6 +363,9 @@ u32 LC32UpdateHostMapping(u32 guest_object,
                           u64 host_object);
 u64 LC32GetHostSelector(u32 guest_selector);
 u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args);
+int LC32InvokeHostSelectorGuarded(u64 host_self, u64 host_cmd, u64 va_args,
+                                  u64 *result, u32 *guest_exception);
+u32 LC32GuestExceptionThrowSymbol(void);
 u64 LC32InvokeHostNSStringFormat(u64 host_self,
                                  u64 host_selector,
                                  u64 host_format,
