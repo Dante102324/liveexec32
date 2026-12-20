@@ -12,6 +12,7 @@
 #import <mach/vm_map.h>
 #import <objc/message.h>
 
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <cerrno>
@@ -2504,6 +2505,7 @@ struct LC32GuestCallbackDiagnostic {
     const char *receiverClassName;
     const char *selectorName;
     u32 guestReceiver;
+    id hostReceiver;
     char arguments[4][64];
     id hostArguments[4];
     unsigned argumentCount;
@@ -4799,6 +4801,9 @@ static bool LC32ObjectIsPlainHostObject(id object) {
     return ![(id)objectClass isGuestClass];
 }
 
+static void LC32AppendGuestIvarInspection(std::string &context,
+        const char *prefix, id hostMirror);
+
 static void LC32AppendObjectCount(std::string &context, const char *label,
         id object) {
     if(!object || !LC32ObjectIsPlainHostObject(object)) return;
@@ -4987,6 +4992,13 @@ static void LC32PublishHostExceptionContext(const char *receiverClassName,
             LC32AppendHostArgumentInspection(context,
                 callback->hostArguments[index]);
         }
+        if(callback->hostReceiver) {
+            @try {
+                LC32AppendGuestIvarInspection(context, "callback receiver",
+                    callback->hostReceiver);
+            } @catch(NSException *ignored) {
+            }
+        }
         if(LC32GuestHostCallTraceTotal != 0) {
             const unsigned recorded = MIN(LC32GuestHostCallTraceTotal,
                 LC32GuestHostCallTraceCapacity);
@@ -5062,6 +5074,7 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
             ? class_getName(object_getClass(self)) : "(null)";
         diagnostic.selectorName = _cmd ? sel_getName(_cmd) : "(null)";
         diagnostic.guestReceiver = guestSelf;
+        diagnostic.hostReceiver = self;
     }
 
     LC32GuestBlockCallbackDescriptor callback = {};
@@ -6055,6 +6068,63 @@ static T LC32GetGuestFloatingIvar(id self, SEL _cmd) {
     T value;
     memcpy(&value, &bits, sizeof(value));
     return value;
+}
+
+/*
+ * Dump the guest-side ivars of a mirrored receiver. The binding registry
+ * already knows each guest ivar's name, offset and encoded type, so this
+ * reads ARM32 memory only; it never enters guest code.
+ */
+static void LC32AppendGuestIvarInspection(std::string &context,
+        const char *prefix, id hostMirror) {
+    if(!hostMirror || LC32ObjectIsPlainHostObject(hostMirror)) return;
+    const u32 guestObject = [hostMirror guest_selfOrNull];
+    if(!guestObject) return;
+    std::vector<std::pair<std::string, LC32GuestIvarBinding>> bindings;
+    {
+        std::lock_guard<std::mutex> lock(LC32GuestIvarGetterMutex);
+        for(Class cls = object_getClass(hostMirror); cls;
+                cls = class_getSuperclass(cls)) {
+            auto classIt = LC32GuestIvarBindings.find(cls);
+            if(classIt == LC32GuestIvarBindings.end()) continue;
+            for(const auto &entry : classIt->second) {
+                bool duplicate = false;
+                for(const auto &existing : bindings) {
+                    if(existing.first == entry.second.name) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if(!duplicate) bindings.emplace_back(
+                    entry.second.name, entry.second);
+            }
+        }
+    }
+    if(bindings.empty()) return;
+    std::sort(bindings.begin(), bindings.end(),
+        [](const auto &first, const auto &second) {
+            return first.first < second.first;
+        });
+    char header[96];
+    snprintf(header, sizeof(header), "\n  %s ivars guest=0x%08x:",
+        prefix, guestObject);
+    context += header;
+    for(const auto &entry : bindings) {
+        const LC32GuestIvarBinding &binding = entry.second;
+        char line[224];
+        if(binding.type == '@' || binding.type == '#') {
+            const u32 value = Dynarmic_current_user_callbacks()->
+                MemoryRead32(guestObject + binding.offset);
+            snprintf(line, sizeof(line), "\n    %s%c = 0x%08x",
+                binding.name.c_str(), binding.type, value);
+        } else {
+            const u64 value = LC32ReadGuestScalarIvar(guestObject, binding);
+            snprintf(line, sizeof(line), "\n    %s%c = %llu (0x%llx)",
+                binding.name.c_str(), binding.type,
+                (unsigned long long)value, (unsigned long long)value);
+        }
+        context += line;
+    }
 }
 
 u32 guest_dlsym(const char *host_name) {
