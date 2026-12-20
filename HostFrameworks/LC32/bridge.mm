@@ -2491,6 +2491,135 @@ static bool LC32SelectorIsInInitializerFamily(SEL selector) {
     return next == '\0' || next < 'a' || next > 'z';
 }
 
+/*
+ * A native framework callback into a guest object can itself call back into
+ * native code which raises an Objective-C exception. The exception boundary
+ * then resumes the guest at its own objc_exception_throw, where the guest
+ * may abort without any native frame to explain which callback was active.
+ * Remember the active callback (and its host object argument classes) for
+ * the following guest crash report. Only class names are read here; no
+ * argument method is invoked while guest execution could be re-entered.
+ */
+struct LC32GuestCallbackDiagnostic {
+    const char *receiverClassName;
+    const char *selectorName;
+    u32 guestReceiver;
+    char arguments[4][64];
+    id hostArguments[4];
+    unsigned argumentCount;
+};
+
+static thread_local const LC32GuestCallbackDiagnostic *
+    LC32ActiveGuestCallbackDiagnostics[16];
+static thread_local unsigned LC32ActiveGuestCallbackDiagnosticDepth;
+
+/* Recent guest->host selector calls made while a native-to-guest callback is
+ * active, kept for the translated host exception's crash context. Only the
+ * selector, receiver class, result class and collection count are stored. */
+struct LC32GuestHostCallTraceEntry {
+    const char *selectorName;
+    char receiverClassName[64];
+    char resultClassName[64];
+    long count;
+};
+constexpr unsigned LC32GuestHostCallTraceCapacity = 48;
+static thread_local LC32GuestHostCallTraceEntry
+    LC32GuestHostCallTrace[LC32GuestHostCallTraceCapacity];
+static thread_local unsigned LC32GuestHostCallTraceNext;
+static thread_local unsigned LC32GuestHostCallTraceTotal;
+
+static bool LC32TraceSelectorInteresting(const char *name) {
+    if(!name) return true;
+    if(strncmp(name, "LC32_", 5) == 0) return false;
+    static const char *const ignored[] = {
+        "retain", "release", "autorelease", "retainCount", "dealloc",
+        "_tryRetain", "_isDeallocating", "allowsWeakReference",
+        "retainWeakReference",
+    };
+    for(const char *candidate : ignored) {
+        if(strcmp(name, candidate) == 0) return false;
+    }
+    return true;
+}
+
+struct LC32GuestCallbackDiagnosticScope {
+    bool pushed;
+    explicit LC32GuestCallbackDiagnosticScope(
+            const LC32GuestCallbackDiagnostic *diagnostic) {
+        constexpr unsigned capacity =
+            sizeof(LC32ActiveGuestCallbackDiagnostics) /
+                sizeof(*LC32ActiveGuestCallbackDiagnostics);
+        pushed = diagnostic &&
+            LC32ActiveGuestCallbackDiagnosticDepth < capacity;
+        if(pushed) {
+            if(LC32ActiveGuestCallbackDiagnosticDepth == 0) {
+                LC32GuestHostCallTraceNext = 0;
+                LC32GuestHostCallTraceTotal = 0;
+            }
+            LC32ActiveGuestCallbackDiagnostics[
+                LC32ActiveGuestCallbackDiagnosticDepth++] = diagnostic;
+        }
+    }
+    ~LC32GuestCallbackDiagnosticScope() {
+        if(pushed) --LC32ActiveGuestCallbackDiagnosticDepth;
+    }
+};
+
+static void LC32CopyClassName(char (&destination)[64], id object) {
+    if(!object) {
+        snprintf(destination, sizeof(destination), "(nil)");
+        return;
+    }
+    Class cls = object_getClass(object);
+    snprintf(destination, sizeof(destination), "%s",
+        cls ? class_getName(cls) : "(null)");
+}
+
+static bool LC32ClassInheritsFrom(Class cls, Class ancestor) {
+    for(Class current = cls; current; current = class_getSuperclass(current)) {
+        if(current == ancestor) return true;
+    }
+    return false;
+}
+
+static void LC32RecordGuestHostCall(SEL selector, id receiver,
+        id resultObject) {
+    if(LC32ActiveGuestCallbackDiagnosticDepth == 0) return;
+    const char *selectorName = selector ? sel_getName(selector) : "(null)";
+    if(!LC32TraceSelectorInteresting(selectorName)) return;
+    LC32GuestHostCallTraceEntry &entry =
+        LC32GuestHostCallTrace[
+            LC32GuestHostCallTraceNext % LC32GuestHostCallTraceCapacity];
+    entry.selectorName = selectorName;
+    LC32CopyClassName(entry.receiverClassName, receiver);
+    entry.count = 0;
+    entry.resultClassName[0] = '\0';
+    if(resultObject) {
+        Class resultClass = object_getClass(resultObject);
+        if(resultClass && ![(id)resultClass isGuestClass]) {
+            bool isCollection = false;
+            NSUInteger count = 0;
+            if(LC32ClassInheritsFrom(resultClass, [NSArray class])) {
+                count = [(NSArray *)resultObject count];
+                isCollection = true;
+            } else if(LC32ClassInheritsFrom(resultClass, [NSSet class])) {
+                count = [(NSSet *)resultObject count];
+                isCollection = true;
+            } else if(LC32ClassInheritsFrom(resultClass, [NSDictionary class])) {
+                count = [(NSDictionary *)resultObject count];
+                isCollection = true;
+            }
+            LC32CopyClassName(entry.resultClassName, resultObject);
+            if(isCollection) entry.count = (long)count;
+        } else {
+            snprintf(entry.resultClassName, sizeof(entry.resultClassName),
+                "guest");
+        }
+    }
+    LC32GuestHostCallTraceNext++;
+    LC32GuestHostCallTraceTotal++;
+}
+
 // guest to host call of objc_msgSend*
 u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
     /* Shadow any initializer which synchronously called guest code for this
@@ -3404,6 +3533,11 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
             result--;
         }
         result = finishIndirectArguments(result);
+        if(returnGuestObject && result) {
+            LC32RecordGuestHostCall(selector, receiver, (id)result);
+        } else if(LC32ActiveGuestCallbackDiagnosticDepth != 0) {
+            LC32RecordGuestHostCall(selector, receiver, nil);
+        }
         if(!returnGuestObject || !result) return result;
 
         /*
@@ -4642,47 +4776,6 @@ static double LC32InvokeGuestSelectorCGRectGuestDoubleHostDouble(
         LC32InvokeGuestSelectorCGRectRaw(self, _cmd, rect));
 }
 
-/*
- * A native framework callback into a guest object can itself call back into
- * native code which raises an Objective-C exception. The exception boundary
- * then resumes the guest at its own objc_exception_throw, where the guest
- * may abort without any native frame to explain which callback was active.
- * Remember the active callback (and its host object argument classes) for
- * the following guest crash report. Only class names are read here; no
- * argument method is invoked while guest execution could be re-entered.
- */
-struct LC32GuestCallbackDiagnostic {
-    const char *receiverClassName;
-    const char *selectorName;
-    u32 guestReceiver;
-    char arguments[4][64];
-    id hostArguments[4];
-    unsigned argumentCount;
-};
-
-static thread_local const LC32GuestCallbackDiagnostic *
-    LC32ActiveGuestCallbackDiagnostics[16];
-static thread_local unsigned LC32ActiveGuestCallbackDiagnosticDepth;
-
-struct LC32GuestCallbackDiagnosticScope {
-    bool pushed;
-    explicit LC32GuestCallbackDiagnosticScope(
-            const LC32GuestCallbackDiagnostic *diagnostic) {
-        constexpr unsigned capacity =
-            sizeof(LC32ActiveGuestCallbackDiagnostics) /
-                sizeof(*LC32ActiveGuestCallbackDiagnostics);
-        pushed = diagnostic &&
-            LC32ActiveGuestCallbackDiagnosticDepth < capacity;
-        if(pushed) {
-            LC32ActiveGuestCallbackDiagnostics[
-                LC32ActiveGuestCallbackDiagnosticDepth++] = diagnostic;
-        }
-    }
-    ~LC32GuestCallbackDiagnosticScope() {
-        if(pushed) --LC32ActiveGuestCallbackDiagnosticDepth;
-    }
-};
-
 static void LC32AppendExceptionText(std::string &text, const char *value,
         size_t limit) {
     if(!value) {
@@ -4762,6 +4855,53 @@ static void LC32AppendHostArgumentInspection(std::string &context, id object) {
                 invalid && LC32ObjectIsPlainHostObject(invalid)
                     ? (unsigned long)[(NSArray *)invalid count] : 0);
             context += summary;
+            if(products && LC32ObjectIsPlainHostObject(products)) {
+                NSArray *productList = (NSArray *)products;
+                const NSUInteger productCount = productList.count;
+                const NSUInteger limit = MIN(productCount,
+                        (NSUInteger)16);
+                for(NSUInteger index = 0; index < limit; index++) {
+                    id product = [productList objectAtIndex:index];
+                    if(!product) {
+                        context += "\n    product[]=(nil)";
+                        continue;
+                    }
+                    if(!LC32ObjectIsPlainHostObject(product)) {
+                        char line[160];
+                        snprintf(line, sizeof(line),
+                            "\n    product[%lu] non-host %s",
+                            (unsigned long)index,
+                            class_getName(object_getClass(product)));
+                        context += line;
+                        continue;
+                    }
+                    id identifier = [product valueForKey:@"productIdentifier"];
+                    id title = [product valueForKey:@"localizedTitle"];
+                    id price = [product valueForKey:@"price"];
+                    const char *identifierText =
+                        [identifier isKindOfClass:[NSString class]]
+                            ? [(NSString *)identifier UTF8String] : nullptr;
+                    const char *titleText =
+                        [title isKindOfClass:[NSString class]]
+                            ? [(NSString *)title UTF8String] : nullptr;
+                    char line[320];
+                    snprintf(line, sizeof(line),
+                        "\n    product[%lu] %s id=%s title=%s price=%s",
+                        (unsigned long)index,
+                        class_getName(object_getClass(product)),
+                        identifierText ? identifierText : "(nil)",
+                        titleText ? titleText : "(nil)",
+                        price ? class_getName(object_getClass(price))
+                              : "(nil)");
+                    context += line;
+                }
+                if(productCount > limit) {
+                    char tail[64];
+                    snprintf(tail, sizeof(tail), "\n    ... %lu more",
+                        (unsigned long)(productCount - limit));
+                    context += tail;
+                }
+            }
         } else if(productsRequestClass &&
                   [object isKindOfClass:productsRequestClass]) {
             id internal = [object valueForKey:@"_productsRequestInternal"];
@@ -4782,6 +4922,16 @@ static void LC32AppendHostArgumentInspection(std::string &context, id object) {
                     [identifiers respondsToSelector:@selector(count)]
                     ? (unsigned long)[(NSSet *)identifiers count] : 0);
             context += summary;
+            if(identifiers && LC32ObjectIsPlainHostObject(identifiers) &&
+               [identifiers isKindOfClass:[NSSet class]]) {
+                for(id identifier in (NSSet *)identifiers) {
+                    const char *text =
+                        [identifier isKindOfClass:[NSString class]]
+                            ? [(NSString *)identifier UTF8String] : nullptr;
+                    context += "\n    identifier=";
+                    LC32AppendExceptionText(context, text, 128);
+                }
+            }
         }
     } @catch(NSException *inspectionException) {
         context += "\n  host arg inspection failed: ";
@@ -4836,6 +4986,43 @@ static void LC32PublishHostExceptionContext(const char *receiverClassName,
                     sizeof(*callback->hostArguments); index++) {
             LC32AppendHostArgumentInspection(context,
                 callback->hostArguments[index]);
+        }
+        if(LC32GuestHostCallTraceTotal != 0) {
+            const unsigned recorded = MIN(LC32GuestHostCallTraceTotal,
+                LC32GuestHostCallTraceCapacity);
+            const unsigned start = LC32GuestHostCallTraceTotal > recorded
+                ? LC32GuestHostCallTraceNext - recorded
+                : 0;
+            char traceHeader[96];
+            snprintf(traceHeader, sizeof(traceHeader),
+                "\n  recent host calls (%u of %u):",
+                recorded, LC32GuestHostCallTraceTotal);
+            context += traceHeader;
+            for(unsigned offset = 0; offset < recorded; offset++) {
+                const LC32GuestHostCallTraceEntry &entry =
+                    LC32GuestHostCallTrace[
+                        (start + offset) % LC32GuestHostCallTraceCapacity];
+                char line[320];
+                if(entry.count) {
+                    snprintf(line, sizeof(line),
+                        "\n    -[%s %s] -> %s count=%ld",
+                        entry.receiverClassName,
+                        entry.selectorName ? entry.selectorName : "(null)",
+                        entry.resultClassName, entry.count);
+                } else if(entry.resultClassName[0]) {
+                    snprintf(line, sizeof(line),
+                        "\n    -[%s %s] -> %s",
+                        entry.receiverClassName,
+                        entry.selectorName ? entry.selectorName : "(null)",
+                        entry.resultClassName);
+                } else {
+                    snprintf(line, sizeof(line),
+                        "\n    -[%s %s]",
+                        entry.receiverClassName,
+                        entry.selectorName ? entry.selectorName : "(null)");
+                }
+                context += line;
+            }
         }
     }
     pendingGuestHostExceptionContext = context;
