@@ -4656,6 +4656,7 @@ struct LC32GuestCallbackDiagnostic {
     const char *selectorName;
     u32 guestReceiver;
     char arguments[4][64];
+    id hostArguments[4];
     unsigned argumentCount;
 };
 
@@ -4698,8 +4699,99 @@ static void LC32AppendExceptionText(std::string &text, const char *value,
     if(length > limit) text += "...";
 }
 
+static bool LC32ObjectIsPlainHostObject(id object) {
+    if(!object) return false;
+    Class objectClass = object_getClass(object);
+    if(!objectClass) return false;
+    return ![(id)objectClass isGuestClass];
+}
+
+static void LC32AppendObjectCount(std::string &context, const char *label,
+        id object) {
+    if(!object || !LC32ObjectIsPlainHostObject(object)) return;
+    NSUInteger count = 0;
+    BOOL isCollection = NO;
+    if([object isKindOfClass:[NSArray class]]) {
+        count = [(NSArray *)object count];
+        isCollection = YES;
+    } else if([object isKindOfClass:[NSSet class]]) {
+        count = [(NSSet *)object count];
+        isCollection = YES;
+    } else if([object isKindOfClass:[NSDictionary class]]) {
+        count = [(NSDictionary *)object count];
+        isCollection = YES;
+    }
+    char summary[192];
+    const Class objectClass = object_getClass(object);
+    if(isCollection) {
+        snprintf(summary, sizeof(summary), "\n  %s %p %s count=%lu",
+            label, object, class_getName(objectClass),
+            (unsigned long)count);
+    } else {
+        snprintf(summary, sizeof(summary), "\n  %s %p %s",
+            label, object, class_getName(objectClass));
+    }
+    context += summary;
+}
+
+static void LC32AppendHostArgumentInspection(std::string &context, id object) {
+    if(!object || !LC32ObjectIsPlainHostObject(object)) return;
+    @try {
+        Class objectClass = object_getClass(object);
+        const char *className = objectClass ? class_getName(objectClass) : nullptr;
+        if(!className) return;
+        LC32AppendObjectCount(context, "host arg", object);
+        Class productsResponseClass = objc_getClass("SKProductsResponse");
+        Class productsRequestClass = objc_getClass("SKProductsRequest");
+        if(productsResponseClass &&
+           [object isKindOfClass:productsResponseClass]) {
+            id products = [object valueForKey:@"products"];
+            id invalid = [object valueForKey:@"invalidProductIdentifiers"];
+            char summary[192];
+            snprintf(summary, sizeof(summary),
+                "\n  SKProductsResponse %p products=%p(%s:%lu) "
+                "invalid=%p(%s:%lu)",
+                object, products,
+                products && object_getClass(products)
+                    ? class_getName(object_getClass(products)) : "(nil)",
+                products && LC32ObjectIsPlainHostObject(products)
+                    ? (unsigned long)[(NSArray *)products count] : 0,
+                invalid,
+                invalid && object_getClass(invalid)
+                    ? class_getName(object_getClass(invalid)) : "(nil)",
+                invalid && LC32ObjectIsPlainHostObject(invalid)
+                    ? (unsigned long)[(NSArray *)invalid count] : 0);
+            context += summary;
+        } else if(productsRequestClass &&
+                  [object isKindOfClass:productsRequestClass]) {
+            id internal = [object valueForKey:@"_productsRequestInternal"];
+            id identifiers = nil;
+            if(internal && LC32ObjectIsPlainHostObject(internal)) {
+                identifiers = [internal valueForKey:@"_productIdentifiers"];
+            }
+            char summary[192];
+            snprintf(summary, sizeof(summary),
+                "\n  SKProductsRequest %p internal=%p(%s) identifiers=%p(%s:%lu)",
+                object, internal,
+                internal && object_getClass(internal)
+                    ? class_getName(object_getClass(internal)) : "(nil)",
+                identifiers,
+                identifiers && object_getClass(identifiers)
+                    ? class_getName(object_getClass(identifiers)) : "(nil)",
+                identifiers && LC32ObjectIsPlainHostObject(identifiers) &&
+                    [identifiers respondsToSelector:@selector(count)]
+                    ? (unsigned long)[(NSSet *)identifiers count] : 0);
+            context += summary;
+        }
+    } @catch(NSException *inspectionException) {
+        context += "\n  host arg inspection failed: ";
+        LC32AppendExceptionText(context,
+            inspectionException.reason.UTF8String, 120);
+    }
+}
+
 static void LC32PublishHostExceptionContext(const char *receiverClassName,
-        SEL selector, NSException *raised) {
+        SEL selector, NSException *raised, id receiverObject) {
     std::string context = "Host exception ";
     LC32AppendExceptionText(context,
         raised && raised.name ? raised.name.UTF8String : nullptr, 80);
@@ -4711,6 +4803,15 @@ static void LC32PublishHostExceptionContext(const char *receiverClassName,
     context += ' ';
     context += selector ? sel_getName(selector) : "(null)";
     context += ']';
+    if(receiverObject && LC32ObjectIsPlainHostObject(receiverObject)) {
+        @try {
+            LC32AppendObjectCount(context, "host receiver", receiverObject);
+        } @catch(NSException *inspectionException) {
+            context += "\n  host receiver inspection failed: ";
+            LC32AppendExceptionText(context,
+                inspectionException.reason.UTF8String, 120);
+        }
+    }
     if(LC32ActiveGuestCallbackDiagnosticDepth != 0) {
         const LC32GuestCallbackDiagnostic *callback =
             LC32ActiveGuestCallbackDiagnostics[
@@ -4729,6 +4830,12 @@ static void LC32PublishHostExceptionContext(const char *receiverClassName,
         for(unsigned index = 0; index < callback->argumentCount; index++) {
             context += ' ';
             context += callback->arguments[index];
+        }
+        for(unsigned index = 0; index < callback->argumentCount &&
+                index < sizeof(callback->hostArguments) /
+                    sizeof(*callback->hostArguments); index++) {
+            LC32AppendHostArgumentInspection(context,
+                callback->hostArguments[index]);
         }
     }
     pendingGuestHostExceptionContext = context;
@@ -4901,6 +5008,8 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
                             sizeof(diagnostic.arguments) /
                                 sizeof(*diagnostic.arguments)) {
                     id argumentObject = (id)hostArgument;
+                    diagnostic.hostArguments[diagnostic.argumentCount] =
+                        argumentObject;
                     snprintf(diagnostic.arguments[
                                 diagnostic.argumentCount++],
                         sizeof(*diagnostic.arguments),
@@ -5076,7 +5185,8 @@ int LC32InvokeHostSelectorGuarded(u64 host_self, u64 host_cmd, u64 va_args,
     }
 
     LC32PublishHostExceptionContext(hostReceiverClassName,
-        (SEL)(host_cmd & ~LC32_HOST_SELECTOR_FLAG_MASK), raised);
+        (SEL)(host_cmd & ~LC32_HOST_SELECTOR_FLAG_MASK), raised,
+        allowUnmappedReceiver ? nil : (id)host_self);
 
     u32 guestObject = 0;
     @try {
