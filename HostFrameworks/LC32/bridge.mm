@@ -4725,11 +4725,11 @@ static void LC32AppendObjectCount(std::string &context, const char *label,
     const Class objectClass = object_getClass(object);
     if(isCollection) {
         snprintf(summary, sizeof(summary), "\n  %s %p %s count=%lu",
-            label, object, class_getName(objectClass),
+            label, (void *)object, class_getName(objectClass),
             (unsigned long)count);
     } else {
         snprintf(summary, sizeof(summary), "\n  %s %p %s",
-            label, object, class_getName(objectClass));
+            label, (void *)object, class_getName(objectClass));
     }
     context += summary;
 }
@@ -4751,12 +4751,12 @@ static void LC32AppendHostArgumentInspection(std::string &context, id object) {
             snprintf(summary, sizeof(summary),
                 "\n  SKProductsResponse %p products=%p(%s:%lu) "
                 "invalid=%p(%s:%lu)",
-                object, products,
+                (void *)object, (void *)products,
                 products && object_getClass(products)
                     ? class_getName(object_getClass(products)) : "(nil)",
                 products && LC32ObjectIsPlainHostObject(products)
                     ? (unsigned long)[(NSArray *)products count] : 0,
-                invalid,
+                (void *)invalid,
                 invalid && object_getClass(invalid)
                     ? class_getName(object_getClass(invalid)) : "(nil)",
                 invalid && LC32ObjectIsPlainHostObject(invalid)
@@ -4772,10 +4772,10 @@ static void LC32AppendHostArgumentInspection(std::string &context, id object) {
             char summary[192];
             snprintf(summary, sizeof(summary),
                 "\n  SKProductsRequest %p internal=%p(%s) identifiers=%p(%s:%lu)",
-                object, internal,
+                (void *)object, (void *)internal,
                 internal && object_getClass(internal)
                     ? class_getName(object_getClass(internal)) : "(nil)",
-                identifiers,
+                (void *)identifiers,
                 identifiers && object_getClass(identifiers)
                     ? class_getName(object_getClass(identifiers)) : "(nil)",
                 identifiers && LC32ObjectIsPlainHostObject(identifiers) &&
