@@ -4945,6 +4945,45 @@ static void LC32AppendHostArgumentInspection(std::string &context, id object) {
     }
 }
 
+static void LC32AppendHostGuestProxies(std::string &context, const char *label,
+        u64 hostAddress) {
+    if(!hostAddress) return;
+    LC32HostWeakRegistry &registry = LC32HostWeakMappings();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    char header[160];
+    snprintf(header, sizeof(header),
+        "\n  %s host=0x%llx guest proxies:", label,
+        (unsigned long long)hostAddress);
+    context += header;
+    unsigned printed = 0;
+    const auto consider = [&](const std::shared_ptr<LC32HostWeakMappingEntry>& entry) {
+        if(!entry || entry->expectedHostAddress != hostAddress) return;
+        if(entry->state != LC32HostWeakMappingState::Live) return;
+        const char *lifetime =
+            entry->lifetime == LC32HostMappingLifetime::Permanent
+                ? "permanent"
+                : entry->lifetime == LC32HostMappingLifetime::Pinned
+                    ? "pinned" : "provisional";
+        char line[128];
+        snprintf(line, sizeof(line), "\n    guest=0x%08x %s",
+            entry->guestObject, lifetime);
+        context += line;
+        ++printed;
+    };
+    if(registry.hostAddressIndexUsable) {
+        auto range = registry.guestObjectsByHostAddress.equal_range(
+            hostAddress);
+        for(auto iterator = range.first; iterator != range.second;
+                ++iterator) {
+            auto entry = registry.entries.find(iterator->second);
+            if(entry != registry.entries.end()) consider(entry->second);
+        }
+    } else {
+        for(const auto &mapping : registry.entries) consider(mapping.second);
+    }
+    if(printed == 0) context += "\n    (none)";
+}
+
 static void LC32PublishHostExceptionContext(const char *receiverClassName,
         SEL selector, NSException *raised, id receiverObject) {
     std::string context = "Host exception ";
@@ -4961,6 +5000,8 @@ static void LC32PublishHostExceptionContext(const char *receiverClassName,
     if(receiverObject && LC32ObjectIsPlainHostObject(receiverObject)) {
         @try {
             LC32AppendObjectCount(context, "host receiver", receiverObject);
+            LC32AppendHostGuestProxies(context, "host receiver",
+                (u64)(uintptr_t)receiverObject);
         } @catch(NSException *inspectionException) {
             context += "\n  host receiver inspection failed: ";
             LC32AppendExceptionText(context,
@@ -6117,13 +6158,27 @@ static void LC32AppendGuestIvarInspection(std::string &context,
                 MemoryRead32(guestObject + binding.offset);
             snprintf(line, sizeof(line), "\n    %s%c = 0x%08x",
                 binding.name.c_str(), binding.type, value);
+            context += line;
+            if(binding.type == '@' && value) {
+                const u64 hostAddress = LC32LookupHostMapping(value);
+                if(hostAddress != 0 &&
+                   hostAddress != LC32_HOST_MAPPING_DEAD) {
+                    const std::string peerLabel =
+                        std::string("host peer ") + binding.name;
+                    LC32AppendObjectCount(context, peerLabel.c_str(),
+                        (id)(uintptr_t)hostAddress);
+                } else {
+                    context += hostAddress == LC32_HOST_MAPPING_DEAD
+                        ? " (dead mapping)" : " (not mapped)";
+                }
+            }
         } else {
             const u64 value = LC32ReadGuestScalarIvar(guestObject, binding);
             snprintf(line, sizeof(line), "\n    %s%c = %llu (0x%llx)",
                 binding.name.c_str(), binding.type,
                 (unsigned long long)value, (unsigned long long)value);
+            context += line;
         }
-        context += line;
     }
 }
 
